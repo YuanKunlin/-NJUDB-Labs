@@ -361,7 +361,146 @@ auto LockManager::GenericLock(
   std::function<void(Transaction*, const ResourceId&, LockMode)> untrack_lock,
   const std::string &lock_type_name
 ) -> bool {
-  NJUDB_STUDENT_TODO(l5, t2);
+  std::unique_lock<std::mutex> guard(latch_);
+  const txn_id_t txn_id = txn->GetTxnId();
+
+  // 事务状态检查：已中止/已提交的事务不能再拿新锁；进入收缩阶段后也不能再加锁
+  if (txn->GetState() == TxnState::ABORTED || txn->GetState() == TxnState::COMMITTED) {
+    throw std::logic_error(fmt::format("{}: transaction {} is not active", lock_type_name, txn_id));
+  }
+  if (txn->GetState() == TxnState::SHIRNKING) {
+    txn->SetState(TxnState::ABORTED);
+    throw std::logic_error(
+        fmt::format("{}: transaction {} cannot acquire lock in shrinking phase", lock_type_name, txn_id));
+  }
+
+  // 找到（或创建）该资源的锁请求队列
+  auto &queue_holder = lock_map[resource_id];
+  if (queue_holder == nullptr) {
+    queue_holder = std::make_shared<LockRequestQueue>();
+  }
+  auto *queue = queue_holder.get();
+
+  auto     request_iter = queue->FindRequest(txn_id);
+  LockMode old_mode     = lock_mode;
+  bool     is_upgrade   = false;
+  if (request_iter != queue->request_queue_.end()) {
+    old_mode = request_iter->lock_mode_;
+    if (old_mode == lock_mode && request_iter->granted_) {
+      return true;  // 同一模式重复申请：幂等
+    }
+    if (old_mode != lock_mode) {
+      if (!CanLockUpgrade(old_mode, lock_mode)) {
+        txn->SetState(TxnState::ABORTED);
+        CleanupLockRequest(queue, txn_id);
+        if (queue->request_queue_.empty()) {
+          lock_map.erase(resource_id);
+        }
+        throw std::logic_error(
+            fmt::format("{}: invalid lock upgrade on resource", lock_type_name));
+      }
+      is_upgrade = true;
+      // 同一资源同时只允许一个升级者，其他升级请求先等它完成
+      while (queue->upgrading_ && queue->upgrading_txn_id_ != txn_id) {
+        queue->cv_.wait(guard);
+        auto current = queue->FindRequest(txn_id);
+        if (current == queue->request_queue_.end()) {
+          return false;  // 等升级期间本事务被中止并清理
+        }
+      }
+      request_iter              = queue->FindRequest(txn_id);
+      request_iter->lock_mode_  = lock_mode;
+      request_iter->granted_    = false;
+      queue->upgrading_         = true;
+      queue->upgrading_txn_id_  = txn_id;
+    }
+    // 同一模式但尚未授予：说明之前已经在等待，继续走等待流程
+  } else {
+    queue->request_queue_.emplace_back(txn_id, lock_mode);
+    request_iter = std::prev(queue->request_queue_.end());
+  }
+
+  // 能否立即授予：与已授予者兼容，且自己之前没有更早的等待者（保持 FIFO）
+  bool can_grant = queue->CanGrant(txn_id, lock_mode);
+  if (can_grant) {
+    for (auto iter = queue->request_queue_.begin(); iter != request_iter; ++iter) {
+      if (!iter->granted_) {
+        can_grant = false;
+        break;
+      }
+    }
+  }
+
+  if (can_grant) {
+    request_iter->granted_ = true;
+    if (is_upgrade) {
+      untrack_lock(txn, resource_id, old_mode);
+      track_lock(txn, resource_id, lock_mode);
+      if (queue->upgrading_txn_id_ == txn_id) {
+        queue->upgrading_        = false;
+        queue->upgrading_txn_id_ = INVALID_TXN_ID;
+      }
+    } else {
+      track_lock(txn, resource_id, lock_mode);
+    }
+    RemoveEdge(txn_id);
+    return true;
+  }
+
+  if (deadlock_policy_ != DeadlockPolicy::DETECTION) {
+    // Wait-Die / Wound-Wait：交给死锁预防策略决定等还是中止（t3 实现）
+    auto action = ApplyPreventionProtocol(txn, queue, lock_mode);
+    if (action == PreventionAction::ABORT_SELF) {
+      ReleaseWoundedTransactionLocks(txn);
+      txn->SetState(TxnState::ABORTED);
+      return false;
+    }
+    if (action == PreventionAction::ABORT_HOLDERS) {
+      std::vector<txn_id_t> holders;
+      for (const auto &other : queue->request_queue_) {
+        if (other.granted_ && other.txn_id_ != txn_id &&
+            !AreLocksCompatible(other.lock_mode_, lock_mode)) {
+          holders.push_back(other.txn_id_);
+        }
+      }
+      for (txn_id_t holder_id : holders) {
+        auto holder = GetTransaction(holder_id);
+        if (holder != nullptr) {
+          ReleaseWoundedTransactionLocks(holder.get());
+          holder->SetState(TxnState::ABORTED);
+        }
+      }
+    }
+  } else {
+    // 等待图检测策略：先登记等待边，环检测在 t3 的 HasCycle 里完成
+    for (const auto &other : queue->request_queue_) {
+      if (other.granted_ && other.txn_id_ != txn_id &&
+          !AreLocksCompatible(other.lock_mode_, lock_mode)) {
+        AddEdge(txn_id, other.txn_id_);
+      }
+    }
+  }
+
+  // 等待授予：条件变量只表示队列可能变化，必须循环重新检查
+  while (true) {
+    auto current = queue->FindRequest(txn_id);
+    if (current == queue->request_queue_.end()) {
+      return false;  // 等待期间被中止并清理
+    }
+    if (current->granted_ && current->lock_mode_ == lock_mode) {
+      if (is_upgrade) {
+        untrack_lock(txn, resource_id, old_mode);
+      }
+      track_lock(txn, resource_id, lock_mode);
+      if (queue->upgrading_txn_id_ == txn_id) {
+        queue->upgrading_        = false;
+        queue->upgrading_txn_id_ = INVALID_TXN_ID;
+      }
+      RemoveEdge(txn_id);
+      return true;
+    }
+    queue->cv_.wait(guard);
+  }
 }
 
 template<typename ResourceId>
@@ -372,7 +511,50 @@ auto LockManager::GenericUnlock(
   std::function<void(Transaction*, const ResourceId&, LockMode)> untrack_lock,
   bool force_unlock
 ) -> bool {
-  NJUDB_STUDENT_TODO(l5, t2);
+  std::unique_lock<std::mutex> guard(latch_);
+  const txn_id_t txn_id = txn->GetTxnId();
+
+  auto map_iter = lock_map.find(resource_id);
+  if (map_iter == lock_map.end()) {
+    if (force_unlock) {
+      return true;  // 终结阶段允许“已经没有请求”的幂等释放
+    }
+    txn->SetState(TxnState::ABORTED);
+    throw std::logic_error(fmt::format("Unlock: transaction {} does not hold the resource", txn_id));
+  }
+  auto queue     = map_iter->second;
+  auto request_it = queue->FindRequest(txn_id);
+  if (request_it == queue->request_queue_.end()) {
+    if (force_unlock) {
+      return true;
+    }
+    txn->SetState(TxnState::ABORTED);
+    throw std::logic_error(fmt::format("Unlock: transaction {} does not hold the resource", txn_id));
+  }
+
+  const LockMode released_mode = request_it->lock_mode_;
+  untrack_lock(txn, resource_id, released_mode);
+  queue->request_queue_.erase(request_it);
+  if (queue->upgrading_ && queue->upgrading_txn_id_ == txn_id) {
+    queue->upgrading_        = false;
+    queue->upgrading_txn_id_ = INVALID_TXN_ID;
+  }
+  // 释放后尝试把队列里能授予的等待请求都唤醒
+  GrantWaitingLocks(queue.get());
+  queue->cv_.notify_all();
+  RemoveEdge(txn_id);
+  if (queue->request_queue_.empty()) {
+    lock_map.erase(map_iter);
+  }
+
+  // 2PL 阶段转换：普通释放进入收缩阶段；READ COMMITTED 提前释放读锁不算收缩
+  if (!force_unlock && txn->GetState() == TxnState::GROWING) {
+    const bool read_committed = txn->GetIsolationLevel() == IsolationLevel::READ_COMMITTED;
+    if (!(read_committed && released_mode == LockMode::SHARED)) {
+      txn->SetState(TxnState::SHIRNKING);
+    }
+  }
+  return true;
 }
 
 //===--------------------------------------------------------------------===//
@@ -436,7 +618,80 @@ auto LockManager::UnlockTuple(Transaction *txn, const RID &rid) -> bool {
 }
 
 void LockManager::UnlockAll(Transaction *txn) {
-  NJUDB_STUDENT_TODO(l5, t2);
+  std::unique_lock<std::mutex> guard(latch_);
+  const txn_id_t txn_id = txn->GetTxnId();
+
+  // 按 记录 -> 页 -> 表 的顺序释放层次化锁
+  auto release_one = [this, txn, txn_id](auto &lock_map, const auto &resource, LockMode mode, auto untrack) {
+    auto map_iter = lock_map.find(resource);
+    if (map_iter == lock_map.end()) {
+      untrack(mode);
+      return;
+    }
+    auto queue      = map_iter->second;
+    auto request_it = queue->FindRequest(txn_id);
+    if (request_it == queue->request_queue_.end()) {
+      untrack(mode);
+      return;
+    }
+    queue->request_queue_.erase(request_it);
+    if (queue->upgrading_ && queue->upgrading_txn_id_ == txn_id) {
+      queue->upgrading_        = false;
+      queue->upgrading_txn_id_ = INVALID_TXN_ID;
+    }
+    GrantWaitingLocks(queue.get());
+    queue->cv_.notify_all();
+    if (queue->request_queue_.empty()) {
+      lock_map.erase(map_iter);
+    }
+    untrack(mode);
+  };
+
+  {
+    std::vector<RID> resources(txn->GetSharedTupleLockSet()->begin(), txn->GetSharedTupleLockSet()->end());
+    for (const RID &rid : resources) {
+      release_one(tuple_lock_map_, rid, LockMode::SHARED,
+          [this, txn, &rid](LockMode mode) { UntrackTupleLock(txn, rid, mode); });
+    }
+  }
+  {
+    std::vector<RID> resources(txn->GetExclusiveTupleLockSet()->begin(), txn->GetExclusiveTupleLockSet()->end());
+    for (const RID &rid : resources) {
+      release_one(tuple_lock_map_, rid, LockMode::EXCLUSIVE,
+          [this, txn, &rid](LockMode mode) { UntrackTupleLock(txn, rid, mode); });
+    }
+  }
+  {
+    std::vector<page_id_t> resources(
+        txn->GetSharedPageLockSet()->begin(), txn->GetSharedPageLockSet()->end());
+    for (page_id_t page_id : resources) {
+      release_one(page_lock_map_, page_id, LockMode::SHARED,
+          [txn, page_id](LockMode mode) { UntrackPageLock(txn, page_id, mode); });
+    }
+  }
+  {
+    std::vector<page_id_t> resources(
+        txn->GetExclusivePageLockSet()->begin(), txn->GetExclusivePageLockSet()->end());
+    for (page_id_t page_id : resources) {
+      release_one(page_lock_map_, page_id, LockMode::EXCLUSIVE,
+          [txn, page_id](LockMode mode) { UntrackPageLock(txn, page_id, mode); });
+    }
+  }
+
+  auto release_table_set = [this, txn, &release_one](auto *lock_set, LockMode mode) {
+    std::vector<table_id_t> resources(lock_set->begin(), lock_set->end());
+    for (table_id_t table_id : resources) {
+      release_one(table_lock_map_, table_id, mode,
+          [this, txn, table_id](LockMode m) { UntrackTableLock(txn, table_id, m); });
+    }
+  };
+  release_table_set(txn->GetSharedTableLockSet(), LockMode::SHARED);
+  release_table_set(txn->GetExclusiveTableLockSet(), LockMode::EXCLUSIVE);
+  release_table_set(txn->GetIntentionSharedTableLockSet(), LockMode::INTENTION_SHARED);
+  release_table_set(txn->GetIntentionExclusiveTableLockSet(), LockMode::INTENTION_EXCLUSIVE);
+  release_table_set(txn->GetSharedIntentionExclusiveTableLockSet(), LockMode::SHARED_INTENTION_EXCLUSIVE);
+
+  RemoveEdge(txn_id);
 }
 
 }  // namespace njudb
