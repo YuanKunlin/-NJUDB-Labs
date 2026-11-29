@@ -11,9 +11,9 @@ BUILD_DIR="${SCRIPT_DIR}/build"
 # ==================== Student configuration ====================
 # Labs listed here compile from source; every other lab uses gold libraries.
 # Examples: "05", "05 06", "all" (all source), or "" (all gold).
-SOURCE_LABS="01 02 03 04 05"
-ENABLE_LAB05_MVCC=true
-ENABLE_LAB06_WAL=false
+SOURCE_LABS="06"
+ENABLE_LAB05_MVCC=false
+ENABLE_LAB06_WAL=true
 BUILD_TYPE="Debug"
 CLEAN_BUILD=false
 # ===============================================================
