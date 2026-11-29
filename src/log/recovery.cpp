@@ -103,7 +103,9 @@ void Recovery::Recover()
 {
   AnalyzeLog();
   Redo();
+  MaybeCrashDuringRecovery("after_redo");
   Undo();
+  MaybeCrashDuringRecovery("after_undo");
 
   // 恢复后的页面尽量刷出，避免再次崩溃时重复 redo（刷页内部会按页 LSN 先刷日志）
   for (auto &[name, db_handle] : db_hdls_) {
@@ -286,6 +288,7 @@ void Recovery::Undo()
       case LogRecordType::UPDATE: {
         const lsn_t next = record.GetPrevLSN();
         UndoLogRecord(record, txn_id);
+        MaybeCrashDuringRecovery("after_undo_record");
         if (next != INVALID_LSN) {
           undo_queue.emplace(next, txn_id);
         } else {

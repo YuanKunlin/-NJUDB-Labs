@@ -21,6 +21,7 @@
 
 #include "database_handle.h"
 #include <csignal>
+#include <filesystem>
 #include <cstdlib>
 #include <fcntl.h>
 #include <unistd.h>
@@ -329,7 +330,98 @@ void DatabaseHandle::OpenIndexesFromDescriptors(const std::vector<IndexDescripto
 
 void DatabaseHandle::RebuildIndexes()
 {
-  NJUDB_STUDENT_TODO(l6, t6);
+  // 索引是表数据的派生结构，WAL 没有记录索引修改，恢复后必须按最终表状态整体重建。
+  auto descriptors = SnapshotIndexDescriptors();
+
+  const auto temp_index_path = [this](const std::string &table_name, const std::string &index_name) {
+    return FILE_NAME(db_name_, table_name + "_" + index_name + INDEX_REBUILD_SUFFIX, IDX_SUFFIX);
+  };
+
+  // 上一次重建中途崩溃可能留下临时索引文件，先清理
+  for (const auto &descriptor : descriptors) {
+    const auto temp_path = temp_index_path(descriptor.table_name_, descriptor.index_name_);
+    if (DiskManager::FileExists(temp_path)) {
+      DiskManager::DestroyFile(temp_path);
+    }
+  }
+
+  if (descriptors.empty()) {
+    // 没有索引：只需要清理遗留 marker
+    ClearIndexRebuildRequired();
+    return;
+  }
+
+  // 1. 先把恢复后的表页持久化，再写 marker（marker 必须先于关闭旧索引落盘）
+  for (auto &[table_id, table] : tables_) {
+    (void)table_id;
+    if (!tbl_mgr_->FlushTable(*table)) {
+      NJUDB_THROW(NJUDB_FILE_WRITE_ERROR,
+          fmt::format("Failed to flush table {} before index rebuild", table->GetTableName()));
+    }
+  }
+  MarkIndexRebuildRequired();
+  MaybeCrashDuringIndexRebuild("after_marker");
+
+  // 2. 为每个索引建临时索引文件，并用表记录填充
+  for (const auto &descriptor : descriptors) {
+    const auto physical_name = descriptor.index_name_ + INDEX_REBUILD_SUFFIX;
+    idx_mgr_->CreateIndexFile(db_name_, physical_name, descriptor.index_name_, descriptor.table_name_,
+        *descriptor.key_schema_, descriptor.index_type_);
+
+    auto temp_index = idx_mgr_->OpenIndexFile(db_name_, physical_name, descriptor.index_name_,
+        descriptor.table_name_, descriptor.index_type_);
+    auto *table = GetTable(descriptor.table_name_);
+    NJUDB_ASSERT(table != nullptr,
+        fmt::format("Table {} must exist while rebuilding index {}", descriptor.table_name_,
+            descriptor.index_name_));
+    try {
+      for (auto rid = table->GetFirstRID(); rid != INVALID_RID; rid = table->GetNextRID(rid)) {
+        auto record = table->GetRecord(rid);
+        temp_index->InsertRecord(*record);
+      }
+    } catch (...) {
+      idx_mgr_->CloseIndex(*temp_index);
+      const auto temp_path = temp_index_path(descriptor.table_name_, descriptor.index_name_);
+      if (DiskManager::FileExists(temp_path)) {
+        DiskManager::DestroyFile(temp_path);
+      }
+      // marker 保留：下次启动会重新执行完整重建
+      throw;
+    }
+    idx_mgr_->CloseIndex(*temp_index);
+    MaybeCrashDuringIndexRebuild("after_temp_index");
+  }
+
+  // 3. 临时索引都建好后再关闭旧索引
+  for (auto &[index_id, index] : indexes_) {
+    (void)index_id;
+    idx_mgr_->CloseIndex(*index);
+  }
+  indexes_.clear();
+  tab_idx_map_.clear();
+  MaybeCrashDuringIndexRebuild("after_close_indexes");
+
+  // 4. 用临时文件替换正式索引文件
+  for (const auto &descriptor : descriptors) {
+    const auto temp_path = temp_index_path(descriptor.table_name_, descriptor.index_name_);
+    const auto official_path =
+        FILE_NAME(db_name_, descriptor.table_name_ + "_" + descriptor.index_name_, IDX_SUFFIX);
+    try {
+      std::filesystem::rename(temp_path, official_path);
+    } catch (const std::filesystem::filesystem_error &e) {
+      NJUDB_THROW(NJUDB_FILE_WRITE_ERROR,
+          fmt::format("Failed to replace index file {}: {}", official_path, e.what()));
+    }
+  }
+  SyncDatabaseDirectory();
+  MaybeCrashDuringIndexRebuild("after_rename");
+
+  // 5. 重新打开正式索引
+  OpenIndexesFromDescriptors(descriptors);
+  MaybeCrashDuringIndexRebuild("after_open_indexes");
+
+  // 6. 全部成功才清 marker
+  ClearIndexRebuildRequired();
 }
 
 void DatabaseHandle::SetLogManager(LogManager *log_manager)
