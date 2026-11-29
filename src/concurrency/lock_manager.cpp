@@ -299,7 +299,40 @@ static void UntrackTupleLock(Transaction *txn, const RID &rid, LockMode /* lock_
 auto LockManager::ApplyPreventionProtocol(Transaction *txn,
                                           LockRequestQueue *queue,
                                           LockMode lock_mode) -> PreventionAction {
-  NJUDB_STUDENT_TODO(l5, t3);
+  // 收集与请求不兼容的已授予持有者
+  std::vector<std::shared_ptr<Transaction>> conflicting_holders;
+  for (const auto &request : queue->request_queue_) {
+    if (request.granted_ && request.txn_id_ != txn->GetTxnId() &&
+        !AreLocksCompatible(request.lock_mode_, lock_mode)) {
+      auto holder = GetTransaction(request.txn_id_);
+      if (holder != nullptr) {
+        conflicting_holders.push_back(std::move(holder));
+      }
+    }
+  }
+  if (conflicting_holders.empty()) {
+    return PreventionAction::GRANT;
+  }
+
+  switch (deadlock_policy_) {
+    case DeadlockPolicy::WAIT_DIE:
+      // 老事务可以等待，年轻事务一旦碰上更老的持有者就中止自己
+      for (const auto &holder : conflicting_holders) {
+        if (holder->GetTimestamp() < txn->GetTimestamp()) {
+          return PreventionAction::ABORT_SELF;
+        }
+      }
+      return PreventionAction::WAIT;
+    case DeadlockPolicy::WOUND_WAIT:
+      // 老事务 wound 掉年轻的持有者，年轻事务等待
+      for (const auto &holder : conflicting_holders) {
+        if (holder->GetTimestamp() > txn->GetTimestamp()) {
+          return PreventionAction::ABORT_HOLDERS;
+        }
+      }
+      return PreventionAction::WAIT;
+    default: return PreventionAction::WAIT;
+  }
 }
 
 //===--------------------------------------------------------------------===//
@@ -307,18 +340,83 @@ auto LockManager::ApplyPreventionProtocol(Transaction *txn,
 //===--------------------------------------------------------------------===//
 
 void LockManager::BuildWaitForGraph() {
-  NJUDB_STUDENT_TODO(l5, t3);
+  wait_for_graph_.clear();
+
+  auto add_edges = [this](auto &lock_map) {
+    for (auto &[resource, queue] : lock_map) {
+      for (const auto &request : queue->request_queue_) {
+        if (request.granted_) {
+          continue;
+        }
+        for (const auto &granted : queue->request_queue_) {
+          if (granted.granted_ && granted.txn_id_ != request.txn_id_ &&
+              !AreLocksCompatible(granted.lock_mode_, request.lock_mode_)) {
+            AddEdge(request.txn_id_, granted.txn_id_);
+          }
+        }
+      }
+    }
+  };
+
+  add_edges(table_lock_map_);
+  add_edges(page_lock_map_);
+  add_edges(tuple_lock_map_);
 }
 
 auto LockManager::HasCycle(txn_id_t *abort_txn_id) -> bool {
-  NJUDB_STUDENT_TODO(l5, t3);
+  *abort_txn_id = INVALID_TXN_ID;
+  std::unordered_set<txn_id_t> visited;
+  std::unordered_set<txn_id_t> rec_stack;
+  for (const auto &pair : wait_for_graph_) {
+    if (visited.find(pair.first) == visited.end()) {
+      if (DFS(pair.first, visited, rec_stack, abort_txn_id)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 auto LockManager::DFS(txn_id_t txn_id,
                       std::unordered_set<txn_id_t> &visited,
                       std::unordered_set<txn_id_t> &rec_stack,
                       txn_id_t *abort_txn_id) -> bool {
-  NJUDB_STUDENT_TODO(l5, t3);
+  visited.insert(txn_id);
+  rec_stack.insert(txn_id);
+
+  auto graph_iter = wait_for_graph_.find(txn_id);
+  if (graph_iter != wait_for_graph_.end()) {
+    for (txn_id_t neighbor : graph_iter->second) {
+      if (rec_stack.find(neighbor) != rec_stack.end()) {
+        // 找到环：在环上选最年轻（时间戳最大）的事务作为牺牲者
+        txn_id_t candidate = neighbor;
+        auto     current   = GetTransaction(txn_id);
+        auto     next      = GetTransaction(neighbor);
+        if (current != nullptr && next != nullptr && current->GetTimestamp() > next->GetTimestamp()) {
+          candidate = txn_id;
+        }
+        if (*abort_txn_id == INVALID_TXN_ID) {
+          *abort_txn_id = candidate;
+        } else {
+          auto best = GetTransaction(*abort_txn_id);
+          auto cand = GetTransaction(candidate);
+          if (best != nullptr && cand != nullptr && cand->GetTimestamp() > best->GetTimestamp()) {
+            *abort_txn_id = candidate;
+          }
+        }
+        rec_stack.erase(txn_id);
+        return true;
+      }
+      if (visited.find(neighbor) == visited.end()) {
+        if (DFS(neighbor, visited, rec_stack, abort_txn_id)) {
+          rec_stack.erase(txn_id);
+          return true;
+        }
+      }
+    }
+  }
+  rec_stack.erase(txn_id);
+  return false;
 }
 
 void LockManager::AddEdge(txn_id_t t1, txn_id_t t2) {
@@ -447,15 +545,64 @@ auto LockManager::GenericLock(
     return true;
   }
 
+  // 中止一个事务：清掉它可能挂着的等待请求、释放已持有的锁并标记为 ABORTED
+  auto abort_transaction = [this](txn_id_t victim_id) {
+    auto victim = GetTransaction(victim_id);
+    if (victim == nullptr) {
+      return;
+    }
+    auto remove_pending = [this, victim_id](auto &lock_map) {
+      for (auto it = lock_map.begin(); it != lock_map.end();) {
+        auto queue_ptr  = it->second;
+        auto request_it = queue_ptr->FindRequest(victim_id);
+        if (request_it != queue_ptr->request_queue_.end() && !request_it->granted_) {
+          queue_ptr->request_queue_.erase(request_it);
+          if (queue_ptr->upgrading_ && queue_ptr->upgrading_txn_id_ == victim_id) {
+            queue_ptr->upgrading_        = false;
+            queue_ptr->upgrading_txn_id_ = INVALID_TXN_ID;
+          }
+          GrantWaitingLocks(queue_ptr.get());
+          queue_ptr->cv_.notify_all();
+        }
+        if (queue_ptr->request_queue_.empty()) {
+          it = lock_map.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    };
+    remove_pending(table_lock_map_);
+    remove_pending(page_lock_map_);
+    remove_pending(tuple_lock_map_);
+    ReleaseWoundedTransactionLocks(victim.get());
+    victim->SetState(TxnState::ABORTED);
+  };
+
   if (deadlock_policy_ != DeadlockPolicy::DETECTION) {
-    // Wait-Die / Wound-Wait：交给死锁预防策略决定等还是中止（t3 实现）
+    // Wait-Die / Wound-Wait：交给死锁预防策略决定等待还是中止
     auto action = ApplyPreventionProtocol(txn, queue, lock_mode);
+    if (action == PreventionAction::GRANT) {
+      request_iter->granted_ = true;
+      if (is_upgrade) {
+        untrack_lock(txn, resource_id, old_mode);
+        track_lock(txn, resource_id, lock_mode);
+        if (queue->upgrading_txn_id_ == txn_id) {
+          queue->upgrading_        = false;
+          queue->upgrading_txn_id_ = INVALID_TXN_ID;
+        }
+      } else {
+        track_lock(txn, resource_id, lock_mode);
+      }
+      RemoveEdge(txn_id);
+      return true;
+    }
     if (action == PreventionAction::ABORT_SELF) {
-      ReleaseWoundedTransactionLocks(txn);
-      txn->SetState(TxnState::ABORTED);
+      // 年轻事务遇到更老的持有者：释放自己已持有的锁并中止，返回 false 让上层处理
+      abort_transaction(txn_id);
       return false;
     }
     if (action == PreventionAction::ABORT_HOLDERS) {
+      // 老事务 wound 掉冲突的年轻持有者
       std::vector<txn_id_t> holders;
       for (const auto &other : queue->request_queue_) {
         if (other.granted_ && other.txn_id_ != txn_id &&
@@ -464,20 +611,33 @@ auto LockManager::GenericLock(
         }
       }
       for (txn_id_t holder_id : holders) {
-        auto holder = GetTransaction(holder_id);
-        if (holder != nullptr) {
-          ReleaseWoundedTransactionLocks(holder.get());
-          holder->SetState(TxnState::ABORTED);
+        abort_transaction(holder_id);
+      }
+      // wound 之后本请求可能已经可以被授予
+      auto granted_iter = queue->FindRequest(txn_id);
+      if (granted_iter != queue->request_queue_.end() && granted_iter->granted_ &&
+          granted_iter->lock_mode_ == lock_mode) {
+        if (is_upgrade) {
+          untrack_lock(txn, resource_id, old_mode);
         }
+        track_lock(txn, resource_id, lock_mode);
+        if (queue->upgrading_txn_id_ == txn_id) {
+          queue->upgrading_        = false;
+          queue->upgrading_txn_id_ = INVALID_TXN_ID;
+        }
+        RemoveEdge(txn_id);
+        return true;
       }
     }
   } else {
-    // 等待图检测策略：先登记等待边，环检测在 t3 的 HasCycle 里完成
-    for (const auto &other : queue->request_queue_) {
-      if (other.granted_ && other.txn_id_ != txn_id &&
-          !AreLocksCompatible(other.lock_mode_, lock_mode)) {
-        AddEdge(txn_id, other.txn_id_);
+    // 等待图检测策略：重建等待图，有环就把最年轻的环上事务作为牺牲者
+    BuildWaitForGraph();
+    txn_id_t victim_id = INVALID_TXN_ID;
+    if (HasCycle(&victim_id)) {
+      if (victim_id == txn_id || victim_id == INVALID_TXN_ID) {
+        return false;
       }
+      abort_transaction(victim_id);
     }
   }
 
