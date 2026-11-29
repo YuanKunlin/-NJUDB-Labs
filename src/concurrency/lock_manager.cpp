@@ -26,6 +26,40 @@
 
 namespace njudb {
 
+namespace {
+
+/// 多粒度锁兼容矩阵：行=已持有，列=新请求；下标顺序 S, X, IS, IX, SIX
+constexpr bool kLockCompatibility[5][5] = {
+    /*        S      X      IS     IX     SIX */
+    /* S   */ {true, false, true, false, false},
+    /* X   */ {false, false, false, false, false},
+    /* IS  */ {true, false, true, true, true},
+    /* IX  */ {false, false, true, true, false},
+    /* SIX */ {false, false, true, false, false},
+};
+
+/// 合法升级方向：相同模式恒为 true，只允许“变强”，降级与无效转换返回 false
+constexpr bool kLockUpgrade[5][5] = {
+    /*        S      X      IS     IX     SIX */
+    /* S   */ {true, true, false, false, true},
+    /* X   */ {false, true, false, false, false},
+    /* IS  */ {true, true, true, true, true},
+    /* IX  */ {false, true, false, true, true},
+    /* SIX */ {false, true, false, false, true},
+};
+
+auto IsLockCompatible(LockMode held, LockMode requested) -> bool
+{
+  return kLockCompatibility[static_cast<int>(held)][static_cast<int>(requested)];
+}
+
+auto IsLockUpgrade(LockMode old_mode, LockMode new_mode) -> bool
+{
+  return kLockUpgrade[static_cast<int>(old_mode)][static_cast<int>(new_mode)];
+}
+
+}  // namespace
+
 static void UntrackPageLock(Transaction *txn, const page_id_t &page_id, LockMode lock_mode);
 static void UntrackTupleLock(Transaction *txn, const RID &rid, LockMode lock_mode);
 
@@ -34,7 +68,16 @@ static void UntrackTupleLock(Transaction *txn, const RID &rid, LockMode lock_mod
 //===--------------------------------------------------------------------===//
 
 auto LockRequestQueue::CanGrant(txn_id_t txn_id, LockMode lock_mode) const -> bool {
-  NJUDB_STUDENT_TODO(l5, t1);
+  // 只和“已经授予给其他事务”的锁比较兼容性；自己的旧请求、尚未授予的等待请求都不参与
+  for (const auto &request : request_queue_) {
+    if (!request.granted_ || request.txn_id_ == txn_id) {
+      continue;
+    }
+    if (!IsLockCompatible(request.lock_mode_, lock_mode)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 //===--------------------------------------------------------------------===//
@@ -42,11 +85,11 @@ auto LockRequestQueue::CanGrant(txn_id_t txn_id, LockMode lock_mode) const -> bo
 //===--------------------------------------------------------------------===//
 
 auto LockManager::AreLocksCompatible(LockMode held, LockMode requested) const -> bool {
-  NJUDB_STUDENT_TODO(l5, t1);
+  return IsLockCompatible(held, requested);
 }
 
 auto LockManager::CanLockUpgrade(LockMode old_mode, LockMode new_mode) const -> bool {
-  NJUDB_STUDENT_TODO(l5, t1);
+  return IsLockUpgrade(old_mode, new_mode);
 }
 
 //===--------------------------------------------------------------------===//
