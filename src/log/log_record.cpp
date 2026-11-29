@@ -115,15 +115,211 @@ LogRecord::LogRecord(txn_id_t txn_id, lsn_t prev_lsn, LogRecordType type,
 //===--------------------------------------------------------------------===//
 
 auto LogRecord::GetSize() const -> size_t {
-  NJUDB_STUDENT_TODO(l6, t1);
+  // 公共头：lsn(4) + size(4) + txn_id(4) + prev_lsn(4) + type(1)
+  constexpr size_t kHeaderSize = sizeof(lsn_t) + sizeof(uint32_t) + sizeof(txn_id_t) +
+                                 sizeof(lsn_t) + sizeof(LogRecordType);
+  switch (log_record_type_) {
+    case LogRecordType::BEGIN: return kHeaderSize + 1;
+    case LogRecordType::COMMIT:
+    case LogRecordType::ABORT:
+    case LogRecordType::CHECKPOINT_BEGIN: return kHeaderSize;
+    case LogRecordType::CHECKPOINT_END: return kHeaderSize + sizeof(uint32_t) + checkpoint_data_.size();
+    case LogRecordType::UPDATE:
+      return kHeaderSize + sizeof(file_id_t) + sizeof(uint32_t) + file_name_.size() +
+             sizeof(page_id_t) + sizeof(uint32_t) + 1 + 1 + sizeof(uint32_t) + sizeof(uint32_t) +
+             old_data_.size() + new_data_.size();
+    case LogRecordType::CLR:
+      return kHeaderSize + sizeof(lsn_t) + sizeof(file_id_t) + sizeof(uint32_t) + file_name_.size() +
+             sizeof(page_id_t) + sizeof(uint32_t) + sizeof(DataOperationType) +
+             sizeof(uint32_t) + new_data_.size();
+    case LogRecordType::INVALID:
+    default:
+      NJUDB_THROW(NJUDB_LOG_INVALID_RECORD, "Cannot compute size of invalid log record");
+  }
 }
 
 auto LogRecord::SerializeTo(char* buffer) const -> size_t {
-  NJUDB_STUDENT_TODO(l6, t1);
+  const size_t total_size = GetSize();
+  char        *cursor     = buffer;
+
+  auto write_bytes = [&cursor](const void *data, size_t size) {
+    if (size > 0) {
+      memcpy(cursor, data, size);
+      cursor += size;
+    }
+  };
+  auto write_u32 = [&write_bytes](uint32_t value) { write_bytes(&value, sizeof(value)); };
+  auto write_i32 = [&write_bytes](int32_t value) { write_bytes(&value, sizeof(value)); };
+
+  write_i32(lsn_);
+  write_u32(static_cast<uint32_t>(total_size));
+  write_i32(txn_id_);
+  write_i32(prev_lsn_);
+  write_bytes(&log_record_type_, sizeof(log_record_type_));
+
+  switch (log_record_type_) {
+    case LogRecordType::BEGIN: {
+      const uint8_t protocol = static_cast<uint8_t>(protocol_);
+      write_bytes(&protocol, sizeof(protocol));
+      break;
+    }
+    case LogRecordType::COMMIT:
+    case LogRecordType::ABORT:
+    case LogRecordType::CHECKPOINT_BEGIN:
+      break;
+    case LogRecordType::CHECKPOINT_END:
+      write_u32(static_cast<uint32_t>(checkpoint_data_.size()));
+      write_bytes(checkpoint_data_.data(), checkpoint_data_.size());
+      break;
+    case LogRecordType::UPDATE: {
+      write_i32(file_id_);
+      write_u32(static_cast<uint32_t>(file_name_.size()));
+      write_bytes(file_name_.data(), file_name_.size());
+      write_i32(page_id_);
+      write_u32(offset_);
+      write_bytes(&operation_type_, sizeof(operation_type_));
+      const uint8_t protocol = static_cast<uint8_t>(protocol_);
+      write_bytes(&protocol, sizeof(protocol));
+      write_u32(static_cast<uint32_t>(old_data_.size()));
+      write_u32(static_cast<uint32_t>(new_data_.size()));
+      write_bytes(old_data_.data(), old_data_.size());
+      write_bytes(new_data_.data(), new_data_.size());
+      break;
+    }
+    case LogRecordType::CLR:
+      write_i32(undo_next_lsn_);
+      write_i32(file_id_);
+      write_u32(static_cast<uint32_t>(file_name_.size()));
+      write_bytes(file_name_.data(), file_name_.size());
+      write_i32(page_id_);
+      write_u32(offset_);
+      write_bytes(&operation_type_, sizeof(operation_type_));
+      write_u32(static_cast<uint32_t>(new_data_.size()));
+      write_bytes(new_data_.data(), new_data_.size());
+      break;
+    default:
+      NJUDB_THROW(NJUDB_LOG_INVALID_RECORD, "Cannot serialize invalid log record");
+  }
+
+  NJUDB_ASSERT(static_cast<size_t>(cursor - buffer) == total_size, "Log record size mismatch");
+  return total_size;
 }
 
 auto LogRecord::DeserializeFrom(const char* buffer, size_t buffer_size) -> LogRecord {
-  NJUDB_STUDENT_TODO(l6, t1);
+  constexpr size_t kHeaderSize = sizeof(lsn_t) + sizeof(uint32_t) + sizeof(txn_id_t) +
+                                 sizeof(lsn_t) + sizeof(LogRecordType);
+  if (buffer == nullptr || buffer_size < MIN_RECORD_SIZE || buffer_size > MAX_RECORD_SIZE) {
+    NJUDB_THROW(NJUDB_LOG_INVALID_RECORD, "Log record buffer is truncated or too large");
+  }
+
+  const char *cursor = buffer;
+  auto read_bytes = [&cursor, &buffer, buffer_size](void *out, size_t size) {
+    if (static_cast<size_t>(cursor - buffer) + size > buffer_size) {
+      NJUDB_THROW(NJUDB_LOG_INVALID_RECORD, "Log record buffer is truncated");
+    }
+    memcpy(out, cursor, size);
+    cursor += size;
+  };
+  auto read_u32 = [&read_bytes]() {
+    uint32_t value = 0;
+    read_bytes(&value, sizeof(value));
+    return value;
+  };
+  auto read_i32 = [&read_bytes]() {
+    int32_t value = 0;
+    read_bytes(&value, sizeof(value));
+    return value;
+  };
+
+  LogRecord record;
+  record.lsn_ = read_i32();
+  const uint32_t stored_size = read_u32();
+  if (stored_size < MIN_RECORD_SIZE || stored_size > MAX_RECORD_SIZE || stored_size != buffer_size) {
+    NJUDB_THROW(NJUDB_LOG_INVALID_RECORD, "Log record length mismatch");
+  }
+  record.size_    = stored_size;
+  record.txn_id_  = read_i32();
+  record.prev_lsn_ = read_i32();
+  read_bytes(&record.log_record_type_, sizeof(record.log_record_type_));
+
+  switch (record.log_record_type_) {
+    case LogRecordType::BEGIN: {
+      uint8_t protocol = 0;
+      read_bytes(&protocol, sizeof(protocol));
+      if (protocol != static_cast<uint8_t>(ConcurrencyProtocol::TWO_PHASE_LOCKING) &&
+          protocol != static_cast<uint8_t>(ConcurrencyProtocol::MVCC)) {
+        NJUDB_THROW(NJUDB_LOG_INVALID_RECORD, "Invalid protocol in BEGIN record");
+      }
+      record.protocol_ = static_cast<ConcurrencyProtocol>(protocol);
+      break;
+    }
+    case LogRecordType::COMMIT:
+    case LogRecordType::ABORT:
+    case LogRecordType::CHECKPOINT_BEGIN:
+      break;
+    case LogRecordType::CHECKPOINT_END: {
+      const uint32_t data_size = read_u32();
+      record.checkpoint_data_.resize(data_size);
+      read_bytes(record.checkpoint_data_.data(), data_size);
+      break;
+    }
+    case LogRecordType::UPDATE: {
+      record.file_id_ = read_i32();
+      const uint32_t name_size = read_u32();
+      record.file_name_.resize(name_size);
+      read_bytes(record.file_name_.data(), name_size);
+      record.page_id_ = read_i32();
+      record.offset_  = read_u32();
+      read_bytes(&record.operation_type_, sizeof(record.operation_type_));
+      uint8_t protocol = 0;
+      read_bytes(&protocol, sizeof(protocol));
+      record.protocol_ = static_cast<ConcurrencyProtocol>(protocol);
+      if (record.operation_type_ != DataOperationType::INSERT &&
+          record.operation_type_ != DataOperationType::UPDATE &&
+          record.operation_type_ != DataOperationType::DELETE) {
+        NJUDB_THROW(NJUDB_LOG_INVALID_RECORD, "Invalid operation in UPDATE record");
+      }
+      if (record.protocol_ != ConcurrencyProtocol::TWO_PHASE_LOCKING &&
+          record.protocol_ != ConcurrencyProtocol::MVCC) {
+        NJUDB_THROW(NJUDB_LOG_INVALID_RECORD, "Invalid protocol in UPDATE record");
+      }
+      const uint32_t old_size = read_u32();
+      const uint32_t new_size = read_u32();
+      record.old_data_.resize(old_size);
+      read_bytes(record.old_data_.data(), old_size);
+      record.new_data_.resize(new_size);
+      read_bytes(record.new_data_.data(), new_size);
+      record.length_ = old_size > 0 ? old_size : new_size;
+      break;
+    }
+    case LogRecordType::CLR: {
+      record.undo_next_lsn_ = read_i32();
+      record.file_id_       = read_i32();
+      const uint32_t name_size = read_u32();
+      record.file_name_.resize(name_size);
+      read_bytes(record.file_name_.data(), name_size);
+      record.page_id_ = read_i32();
+      record.offset_  = read_u32();
+      read_bytes(&record.operation_type_, sizeof(record.operation_type_));
+      if (record.operation_type_ != DataOperationType::INSERT &&
+          record.operation_type_ != DataOperationType::UPDATE &&
+          record.operation_type_ != DataOperationType::DELETE) {
+        NJUDB_THROW(NJUDB_LOG_INVALID_RECORD, "Invalid operation in CLR record");
+      }
+      const uint32_t redo_size = read_u32();
+      record.new_data_.resize(redo_size);
+      read_bytes(record.new_data_.data(), redo_size);
+      record.length_ = redo_size;
+      break;
+    }
+    default:
+      NJUDB_THROW(NJUDB_LOG_INVALID_RECORD, "Invalid log record type");
+  }
+
+  if (static_cast<size_t>(cursor - buffer) != buffer_size) {
+    NJUDB_THROW(NJUDB_LOG_INVALID_RECORD, "Log record has trailing bytes");
+  }
+  return record;
 }
 
 auto LogRecord::ToString() const -> std::string {
