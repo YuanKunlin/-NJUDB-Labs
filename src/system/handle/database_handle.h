@@ -89,6 +89,7 @@ public:
   void SetLockManager(LockManager *lock_manager) { lock_manager_ = lock_manager; }
 
   void SetVersionManager(VersionManager *version_manager) { version_manager_ = version_manager; }
+  auto GetVersionManager() const -> VersionManager * { return version_manager_; }
 
   void SetLogManager(LogManager *log_manager);
 

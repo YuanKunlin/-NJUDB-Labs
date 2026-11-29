@@ -56,11 +56,25 @@ auto GarbageCollector::Stop() -> void {
 }
 
 auto GarbageCollector::CollectGarbage() -> void {
-  NJUDB_STUDENT_TODO(l5_bonus, b4);
+  std::lock_guard<std::mutex> lock(collection_latch_);
+  const timestamp_t watermark = timestamp_oracle_ != nullptr ? timestamp_oracle_->GetWatermark() : MAX_TS;
+
+  // 先回收逻辑删除再裁剪版本：删除标记本身是回收的依据，必须等物理回收完成
+  const size_t reclaimed = version_manager_->ReclaimDeletedTuples(watermark);
+  const size_t pruned    = version_manager_->PruneVersions(watermark);
+  total_pruned_.fetch_add(pruned);
+  total_reclaimed_.fetch_add(reclaimed);
 }
 
 auto GarbageCollector::PruneTuple(table_id_t table_id, const RID &rid) -> size_t {
-  NJUDB_STUDENT_TODO(l5_bonus, b4);
+  auto chain = version_manager_->GetVersionChain(table_id, rid);
+  if (chain == nullptr) {
+    return 0;
+  }
+  const timestamp_t watermark = timestamp_oracle_ != nullptr ? timestamp_oracle_->GetWatermark() : MAX_TS;
+  const size_t      pruned    = chain->PruneVersions(watermark);
+  total_pruned_.fetch_add(pruned);
+  return pruned;
 }
 
 auto GarbageCollector::RunGarbageCollection() -> void {

@@ -108,6 +108,9 @@ public:
   /** Remove a pending logical delete when the associated write fails. */
   void CancelPendingDelete(TableHandle *table, const RID &rid, UndoRecord *delete_version);
 
+  /** Remove a pending logical delete by its version only (transaction abort path). */
+  void CancelPendingDelete(UndoRecord *delete_version);
+
   //===--------------------------------------------------------------------===//
   // Version retrieval
   //===--------------------------------------------------------------------===//

@@ -26,27 +26,36 @@
 namespace njudb {
 
 auto TimestampOracle::GetNextTimestamp() -> timestamp_t {
-  NJUDB_STUDENT_TODO(l5_bonus, b1);
+  // fetch_add 返回旧值：GetCurrentTimestamp 看到的下一个未被分配的值
+  return next_timestamp_.fetch_add(1);
 }
 
 auto TimestampOracle::GetCurrentTimestamp() const -> timestamp_t {
-  NJUDB_STUDENT_TODO(l5_bonus, b1);
+  return next_timestamp_.load();
 }
 
 void TimestampOracle::RegisterTransaction(timestamp_t read_ts) {
-  NJUDB_STUDENT_TODO(l5_bonus, b1);
+  std::lock_guard<std::mutex> lock(latch_);
+  active_transactions_.insert(read_ts);
 }
 
 void TimestampOracle::UnregisterTransaction(timestamp_t read_ts) {
-  NJUDB_STUDENT_TODO(l5_bonus, b1);
+  std::lock_guard<std::mutex> lock(latch_);
+  active_transactions_.erase(read_ts);
 }
 
 auto TimestampOracle::GetWatermark() const -> timestamp_t {
-  NJUDB_STUDENT_TODO(l5_bonus, b1);
+  std::lock_guard<std::mutex> lock(latch_);
+  if (active_transactions_.empty()) {
+    return next_timestamp_.load();
+  }
+  auto it = std::min_element(active_transactions_.begin(), active_transactions_.end());
+  return *it;
 }
 
 auto TimestampOracle::GetActiveTransactionCount() const -> size_t {
-  NJUDB_STUDENT_TODO(l5_bonus, b1);
+  std::lock_guard<std::mutex> lock(latch_);
+  return active_transactions_.size();
 }
 
 }  // namespace njudb

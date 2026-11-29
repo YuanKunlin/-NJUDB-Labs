@@ -23,6 +23,7 @@
 #include "timestamp_oracle.h"
 #include "lock_manager.h"
 #include "undo_record.h"
+#include "concurrency/version_manager.h"
 #include "system/handle/database_handle.h"
 #include "../common/error.h"
 
@@ -34,7 +35,83 @@ namespace {
 
 void RollbackMVCCWrites(Transaction *txn, DatabaseHandle *db_handle)
 {
-  NJUDB_STUDENT_TODO(l5_bonus, b3);
+  // 先撤销逻辑删除的待回收登记，避免 GC 之后访问已释放的版本
+  VersionManager *version_manager = db_handle != nullptr ? db_handle->GetVersionManager() : nullptr;
+  if (version_manager != nullptr) {
+    for (auto *undo : txn->GetUndoRecords()) {
+      if (undo->IsDeleted()) {
+        version_manager->CancelPendingDelete(undo);
+      }
+    }
+  }
+
+  if (db_handle != nullptr) {
+    // 索引写集合逆序恢复
+    auto &index_write_set = txn->GetIndexWriteSet();
+    for (auto it = index_write_set.rbegin(); it != index_write_set.rend(); ++it) {
+      auto *index_handle = db_handle->GetIndex(it->index_id_);
+      if (index_handle == nullptr) {
+        continue;
+      }
+      try {
+        switch (it->type_) {
+          case IndexWriteType::INSERT:
+            if (it->new_tuple_ != nullptr) {
+              index_handle->DeleteRecord(*it->new_tuple_);
+            }
+            break;
+          case IndexWriteType::DELETE:
+            if (it->old_tuple_ != nullptr) {
+              index_handle->InsertRecord(*it->old_tuple_);
+            }
+            break;
+          case IndexWriteType::UPDATE:
+            if (it->new_tuple_ != nullptr) {
+              index_handle->DeleteRecord(*it->new_tuple_);
+            }
+            if (it->old_tuple_ != nullptr) {
+              index_handle->InsertRecord(*it->old_tuple_);
+            }
+            break;
+        }
+      } catch (const NJUDBException_ &) {
+      }
+    }
+
+    // 表写集合逆序恢复：INSERT 删行、UPDATE 覆盖旧值、逻辑 DELETE 保持原行
+    auto &write_set = txn->GetWriteSet();
+    for (auto it = write_set.rbegin(); it != write_set.rend(); ++it) {
+      auto &write_record = *it;
+      auto *table_handle  = db_handle->GetTable(write_record.table_id_);
+      if (table_handle == nullptr) {
+        continue;
+      }
+      try {
+        if (write_record.old_tuple_ == nullptr) {
+          table_handle->DeleteRecord(write_record.rid_, nullptr);
+        } else {
+          bool exists = true;
+          try {
+            table_handle->GetRecord(write_record.rid_, nullptr);
+          } catch (const NJUDBException_ &) {
+            exists = false;
+          }
+          if (exists) {
+            table_handle->UpdateRecord(write_record.rid_, *write_record.old_tuple_, nullptr);
+          } else {
+            table_handle->InsertRecord(write_record.rid_, *write_record.old_tuple_, nullptr);
+          }
+        }
+      } catch (const NJUDBException_ &) {
+      }
+    }
+  }
+
+  for (auto *undo : txn->GetUndoRecords()) {
+    undo->Abort();
+  }
+  txn->ClearWriteSet();
+  txn->ClearIndexWriteSet();
 }
 
 void AppendCLRForUndo(LogManager *log_manager, Transaction *txn,
@@ -104,8 +181,14 @@ void TxnManager::Begin(txn_id_t txn_id, IsolationLevel isolation_level, Concurre
   txn->SetState(TxnState::GROWING);
 
   if (protocol == ConcurrencyProtocol::MVCC) {
-    // Bonus: obtain/register the snapshot timestamp and initialize MVCC timestamps.
-    NJUDB_STUDENT_TODO(l5_bonus, b3);
+    if (timestamp_oracle_ == nullptr) {
+      NJUDB_THROW(NJUDB_UNSUPPORTED_OP, "MVCC transactions require a TimestampOracle");
+    }
+    // 快照时间戳：开始时刻的时间线水位，并登记到活动集合供 GC 使用
+    const timestamp_t read_ts = timestamp_oracle_->GetNextTimestamp();
+    txn->SetReadTimestamp(read_ts);
+    txn->SetTimestamp(read_ts);
+    timestamp_oracle_->RegisterTransaction(read_ts);
   } else {
     // 2PL 用单调递增的时间戳判断事务的新老（死锁预防需要）
     txn->SetTimestamp(GetNextTimestamp());
@@ -136,8 +219,16 @@ void TxnManager::Commit(txn_id_t txn_id)
   }
 
   if (txn->GetProtocol() == ConcurrencyProtocol::MVCC) {
-    // Bonus: choose the commit timestamp, publish versions and retire the snapshot.
-    NJUDB_STUDENT_TODO(l5_bonus, b3);
+    // 提交时间戳必须大于所有快照读时间戳；把所有 undo 版本发布为已提交
+    const timestamp_t commit_ts = timestamp_oracle_ != nullptr ? timestamp_oracle_->GetNextTimestamp()
+                                                               : txn->GetReadTimestamp() + 1;
+    txn->SetCommitTimestamp(commit_ts);
+    for (auto *undo : txn->GetUndoRecords()) {
+      undo->Commit(commit_ts);
+    }
+    if (timestamp_oracle_ != nullptr) {
+      timestamp_oracle_->UnregisterTransaction(txn->GetReadTimestamp());
+    }
   } else {
     // 严格 2PL：所有锁都留到事务提交时一次性释放
     if (lock_manager_ != nullptr) {
@@ -169,8 +260,10 @@ void TxnManager::Abort(txn_id_t txn_id, DatabaseHandle *db_handle)
 
   if (txn->GetProtocol() == ConcurrencyProtocol::MVCC) {
     RollbackMVCCWrites(txn, db_handle);
-    // Bonus: invalidate this transaction's versions and retire its snapshot.
-    NJUDB_STUDENT_TODO(l5_bonus, b3);
+    // 版本已在 RollbackMVCCWrites 里标记为中止；这里只注销快照并清理簿记
+    if (timestamp_oracle_ != nullptr) {
+      timestamp_oracle_->UnregisterTransaction(txn->GetReadTimestamp());
+    }
 
     if (log_manager_ != nullptr) {
       LogRecord abort_record(txn_id, txn->GetPrevLSN(), LogRecordType::ABORT);
