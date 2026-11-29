@@ -180,22 +180,70 @@ void TxnManager::Abort(txn_id_t txn_id, DatabaseHandle *db_handle)
     return;
   }
 
-  // Index entries are not logged separately; restore them before table tuples.
-  auto &index_write_set = txn->GetIndexWriteSet();
-  for (auto it = index_write_set.rbegin(); it != index_write_set.rend(); ++it) {
-    NJUDB_STUDENT_TODO(l5, t4);
+  if ((!txn->GetIndexWriteSet().empty() || !txn->GetWriteSet().empty()) && db_handle == nullptr) {
+    NJUDB_THROW(NJUDB_UNSUPPORTED_OP, "Abort requires DatabaseHandle to roll back modifications");
   }
 
+  // 索引条目没有单独的日志，先于表元组按相反顺序恢复。
+  // 正向 INSERT -> 回滚时删条目；正向 DELETE -> 回滚时补条目；UPDATE -> 删新键、补旧键。
+  auto &index_write_set = txn->GetIndexWriteSet();
+  for (auto it = index_write_set.rbegin(); it != index_write_set.rend(); ++it) {
+    auto *index_handle = db_handle->GetIndex(it->index_id_);
+    if (index_handle == nullptr) {
+      continue;
+    }
+    switch (it->type_) {
+      case IndexWriteType::INSERT:
+        if (it->new_tuple_ != nullptr) {
+          index_handle->DeleteRecord(*it->new_tuple_);
+        }
+        break;
+      case IndexWriteType::DELETE:
+        if (it->old_tuple_ != nullptr) {
+          index_handle->InsertRecord(*it->old_tuple_);
+        }
+        break;
+      case IndexWriteType::UPDATE:
+        if (it->new_tuple_ != nullptr) {
+          index_handle->DeleteRecord(*it->new_tuple_);
+        }
+        if (it->old_tuple_ != nullptr) {
+          index_handle->InsertRecord(*it->old_tuple_);
+        }
+        break;
+    }
+  }
+
+  // 表元组再按相反顺序恢复：INSERT 删行、UPDATE 覆盖旧值、DELETE 按原 RID 重插
   auto &write_set = txn->GetWriteSet();
   for (auto it = write_set.rbegin(); it != write_set.rend(); ++it) {
     auto &write_record = *it;
-    // Required: apply the physical inverse operation to the table tuple.
-    NJUDB_STUDENT_TODO(l5, t4);
+    auto *table_handle  = db_handle->GetTable(write_record.table_id_);
+    if (table_handle == nullptr) {
+      continue;
+    }
+    if (write_record.old_tuple_ == nullptr) {
+      table_handle->DeleteRecord(write_record.rid_, nullptr);
+    } else {
+      bool exists = true;
+      try {
+        table_handle->GetRecord(write_record.rid_, nullptr);
+      } catch (const NJUDBException_ &) {
+        exists = false;
+      }
+      if (exists) {
+        table_handle->UpdateRecord(write_record.rid_, *write_record.old_tuple_, nullptr);
+      } else {
+        table_handle->InsertRecord(write_record.rid_, *write_record.old_tuple_, nullptr);
+      }
+    }
 
     if (log_manager_ != nullptr) {
       AppendCLRForUndo(log_manager_, txn, db_handle, write_record);
     }
   }
+  txn->ClearIndexWriteSet();
+  txn->ClearWriteSet();
 
   if (log_manager_ != nullptr) {
     LogRecord abort_record(txn_id, txn->GetPrevLSN(), LogRecordType::ABORT);
