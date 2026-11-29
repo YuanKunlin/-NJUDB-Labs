@@ -100,15 +100,15 @@ void TxnManager::Begin(txn_id_t txn_id, IsolationLevel isolation_level, Concurre
   NJUDB_ASSERT(tid_to_ts_.find(txn_id) == tid_to_ts_.end(), "txn_id already exists");
 
   auto txn = std::make_shared<Transaction>(txn_id, isolation_level, protocol);
-  // Required: initialize the transaction lifecycle state.
-  NJUDB_STUDENT_TODO(l5, t4);
+  // 事务从 GROWING 阶段开始，只有提交/回滚才会离开该状态
+  txn->SetState(TxnState::GROWING);
 
   if (protocol == ConcurrencyProtocol::MVCC) {
     // Bonus: obtain/register the snapshot timestamp and initialize MVCC timestamps.
     NJUDB_STUDENT_TODO(l5_bonus, b3);
   } else {
-    // Required: assign the timestamp used by 2PL deadlock prevention.
-    NJUDB_STUDENT_TODO(l5, t4);
+    // 2PL 用单调递增的时间戳判断事务的新老（死锁预防需要）
+    txn->SetTimestamp(GetNextTimestamp());
   }
 
   if (log_manager_ != nullptr) {
@@ -139,12 +139,15 @@ void TxnManager::Commit(txn_id_t txn_id)
     // Bonus: choose the commit timestamp, publish versions and retire the snapshot.
     NJUDB_STUDENT_TODO(l5_bonus, b3);
   } else {
-    // Required: strict 2PL releases every lock only at transaction end.
-    NJUDB_STUDENT_TODO(l5, t4);
+    // 严格 2PL：所有锁都留到事务提交时一次性释放
+    if (lock_manager_ != nullptr) {
+      lock_manager_->UnlockAll(txn);
+    }
   }
 
-  // Required: finish the lifecycle transition only after protocol work succeeds.
-  NJUDB_STUDENT_TODO(l5, t4);
+  txn->SetState(TxnState::COMMITTED);
+  txn->ClearWriteSet();
+  txn->ClearIndexWriteSet();
 }
 
 void TxnManager::Abort(txn_id_t txn_id, DatabaseHandle *db_handle)
@@ -157,8 +160,12 @@ void TxnManager::Abort(txn_id_t txn_id, DatabaseHandle *db_handle)
       reinterpret_cast<void *>(1), [this, txn_id](void *) { FinishTransaction(txn_id); });
   auto *txn = txn_handle.get();
 
-  // Required: reject an already committed transaction and enter ABORTED state.
-  NJUDB_STUDENT_TODO(l5, t4);
+  // 已经提交的事务不能再回滚
+  if (txn->GetState() == TxnState::COMMITTED) {
+    NJUDB_THROW(NJUDB_TXN_ABORTED,
+        fmt::format("Transaction {} is already committed and cannot be aborted", txn_id));
+  }
+  txn->SetState(TxnState::ABORTED);
 
   if (txn->GetProtocol() == ConcurrencyProtocol::MVCC) {
     RollbackMVCCWrites(txn, db_handle);
@@ -196,8 +203,10 @@ void TxnManager::Abort(txn_id_t txn_id, DatabaseHandle *db_handle)
     log_manager_->FlushLog();
   }
 
-  // Required: strict 2PL releases locks only after rollback is complete.
-  NJUDB_STUDENT_TODO(l5, t4);
+  // 严格 2PL：回滚完成后才释放锁，避免其他事务看到中间状态
+  if (lock_manager_ != nullptr) {
+    lock_manager_->UnlockAll(txn);
+  }
 }
 
 void TxnManager::SetTransaction(Transaction *txn) {}
