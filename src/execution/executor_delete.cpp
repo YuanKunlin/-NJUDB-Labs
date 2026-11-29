@@ -46,6 +46,10 @@ void DeleteExecutor::Init()
     } else {
       for (auto *index : indexes_) {
         index->DeleteRecord(*record);
+        if (txn != nullptr) {
+          txn->AppendIndexWriteRecord(
+              IndexWriteRecord(IndexWriteType::DELETE, index->GetIndexId(), record->Clone(), nullptr));
+        }
       }
       tbl_->DeleteRecord(record->GetRID(), txn);
     }

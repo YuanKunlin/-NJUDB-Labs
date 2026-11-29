@@ -104,6 +104,10 @@ void UpdateExecutor::Init()
     } else {
       for (auto *index : indexes_) {
         index->UpdateRecord(*old_record, *new_record);
+        if (txn != nullptr) {
+          txn->AppendIndexWriteRecord(IndexWriteRecord(
+              IndexWriteType::UPDATE, index->GetIndexId(), old_record->Clone(), new_record->Clone()));
+        }
       }
       tbl_->UpdateRecord(new_record->GetRID(), *new_record, txn);
     }

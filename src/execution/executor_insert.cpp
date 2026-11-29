@@ -72,6 +72,10 @@ void InsertExecutor::Init()
       record->SetRID(rid);
       for (auto *index : indexes_) {
         index->InsertRecord(*record);
+        if (txn != nullptr) {
+          txn->AppendIndexWriteRecord(
+              IndexWriteRecord(IndexWriteType::INSERT, index->GetIndexId(), nullptr, record->Clone()));
+        }
       }
     }
     ++count;
